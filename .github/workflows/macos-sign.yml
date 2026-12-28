@@ -1,0 +1,107 @@
+name: Time Will Bill macOS package signing (Apple Silicon)
+
+# Builds Time Will Bill (arm64) from a public tag in forkcommons/time-will-bill,
+# signs it with Developer ID Application and Installer certificates, notarizes
+# with Apple, staples the ticket, verifies with spctl, and uploads the signed
+# .pkg plus SHA256SUMS.txt.
+#
+# Run by hand:
+#   gh workflow run macos-sign.yml -R scottconverse-apps/time-will-bill-macos-signing -f tag=v0.1.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag in forkcommons/time-will-bill to build and sign (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 160
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Fail early if any signing secret is empty
+        env:
+          MACOS_CERT_APP_P12_BASE64: ${{ secrets.MACOS_CERT_APP_P12_BASE64 }}
+          MACOS_CERT_INSTALLER_P12_BASE64: ${{ secrets.MACOS_CERT_INSTALLER_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          missing=0
+          for name in MACOS_CERT_APP_P12_BASE64 MACOS_CERT_INSTALLER_P12_BASE64 MACOS_CERT_P12_PASSWORD \
+                      APPLE_TEAM_ID APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::secret $name is empty: it must be a scottconverse-apps organization secret visible to this public repo"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Validate release tag and derive version
+        id: version
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must match vX.Y.Z (got: $TAG)"; exit 1; }
+          version="${TAG#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version"
+
+      - name: Checkout Time Will Bill source at tag
+        uses: actions/checkout@v4
+        with:
+          repository: forkcommons/time-will-bill
+          ref: refs/tags/${{ inputs.tag }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: source/web/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build unsigned Apple Silicon package
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          npm --prefix source/web ci
+          npm --prefix source/web run build
+          python3 source/packaging/build.py macos --arch arm64 --version "$version"
+          test -f "source/packaging/dist/TimeWillBill-$version-macos-arm64.pkg"
+
+      - name: Sign, notarize, staple, and verify package
+        env:
+          UNSIGNED_PKG: ${{ github.workspace }}/source/packaging/dist/TimeWillBill-${{ steps.version.outputs.version }}-macos-arm64.pkg
+          SIGNED_DIR: ${{ runner.temp }}/signed
+          MACOS_CERT_APP_P12_BASE64: ${{ secrets.MACOS_CERT_APP_P12_BASE64 }}
+          MACOS_CERT_INSTALLER_P12_BASE64: ${{ secrets.MACOS_CERT_INSTALLER_P12_BASE64 }}
+          MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash source/packaging/macos/sign.sh
+
+      - name: Upload signed package
+        uses: actions/upload-artifact@v4
+        with:
+          name: TimeWillBill-${{ steps.version.outputs.version }}-macos-arm64-signed
+          path: |
+            ${{ runner.temp }}/signed/TimeWillBill-${{ steps.version.outputs.version }}-macos-arm64.pkg
+            ${{ runner.temp }}/signed/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 60
